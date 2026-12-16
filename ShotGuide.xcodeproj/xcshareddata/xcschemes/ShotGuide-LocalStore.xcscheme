@@ -98,7 +98,7 @@
             ReferencedContainer = "container:ShotGuide.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
-      <StoreKitConfigurationFileReference identifier = "../../ShotGuideUITests/PosePacks.storekit">
+      <StoreKitConfigurationFileReference identifier = "../../ShotGuideUITests/ShotGuidePro.storekit">
       </StoreKitConfigurationFileReference>
    </LaunchAction>
    <ProfileAction

@@ -1,0 +1,37 @@
+{
+  "identifier": "421CD68F",
+  "nonRenewingSubscriptions": [],
+  "products": [
+    {
+      "displayPrice": "9.99",
+      "familyShareable": false,
+      "internalID": "6848045123",
+      "localizations": [
+        {
+          "description": "64 more guides, scene advice, filters and no ads",
+          "displayName": "ShotGuide Pro",
+          "locale": "en_US"
+        },
+        {
+          "description": "เพิ่ม 64 ไกด์ แนะนำและวิเคราะห์ภาพ ฟิลเตอร์ ไม่มีโฆษณา",
+          "displayName": "ShotGuide Pro",
+          "locale": "th"
+        }
+      ],
+      "productID": "com.ammalesy.shotguide.pro",
+      "referenceName": "ShotGuide Pro",
+      "type": "NonConsumable"
+    }
+  ],
+  "settings": {
+    "_failTransactionsEnabled": false,
+    "_locale": "en_US",
+    "_storefront": "USA",
+    "_storeKitErrors": []
+  },
+  "subscriptionGroups": [],
+  "version": {
+    "major": 3,
+    "minor": 0
+  }
+}

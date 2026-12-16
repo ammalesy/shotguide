@@ -26,7 +26,7 @@ enum Look:String,CaseIterable {
     }
     static func choose(_ reading:Reading,guide:Guide)->Look {
         if reading.light < 0.24 { return .silk }
-        if guide.pose || reading.kind == .portrait || reading.kind == .group { return reading.warmth > 0.12 ? .silk : .rose }
+        if reading.kind == .portrait || reading.kind == .group { return reading.warmth > 0.12 ? .silk : .rose }
         if reading.warmth > 0.16 { return .faded }
         if reading.warmth < -0.14 { return .honey }
         if reading.kind == .meal || reading.kind == .flower { return .vivid }
@@ -34,7 +34,8 @@ enum Look:String,CaseIterable {
         case .symmetry,.triangle: return .silver
         case .tunnel,.diagonal: return .teal
         case .horizon: return .aqua
-        case .spiral,.phi: return .faded
+        case .mono: return .silver
+        case .spiral,.phi,.goldenRect: return .faded
         default: return reading.light > 0.7 ? .forest : .honey
         }
     }

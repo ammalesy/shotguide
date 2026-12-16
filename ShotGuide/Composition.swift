@@ -3,6 +3,7 @@ import SwiftUI
 struct SelectedPoint {
     var point:CGPoint?
     let name:String?
+    var bounds:CGRect? = nil
 }
 
 struct Composition {
@@ -43,12 +44,13 @@ struct Composition {
     // Score all distinct assignments. Prefer layouts that preserve the observed spacing.
     static func targets(_ points:[CGPoint],guide:Guide,flip:Bool,ratio:CGFloat)->[CGPoint] {
         let n = points.count
-        let a:CGFloat = guide == .phi ? 0.381966 : 1/3
+        let a:CGFloat = guide == .phi ? GoldenGeometry.inset : 1/3
         let b = 1-a
         let grid = [CGPoint(x:a,y:a),CGPoint(x:b,y:a),CGPoint(x:a,y:b),CGPoint(x:b,y:b)]
         var templates:[[CGPoint]] = []
         var pinFirst = false
         switch guide {
+        case .off: return points
         case .thirds,.phi: templates = [grid]
         case .odds: templates = [Guide.oddPoints]
         case .negative: templates = [[CGPoint(x:0.16,y:0.80),CGPoint(x:0.32,y:0.80),CGPoint(x:0.24,y:0.70)]]
@@ -74,15 +76,12 @@ struct Composition {
         case .horizon:
             let xs:[CGFloat] = n == 2 ? [a,b] : [0.2,0.5,0.8]
             templates = [a,b].map { y in xs.map { CGPoint(x:$0,y:y) } }
-        case .spiral:
-            pinFirst = true
-            templates = [[CGPoint(x:0.61,y:0.39),CGPoint(x:0.24,y:0.39),CGPoint(x:0.61,y:0.76)]]
         case .tunnel:
             pinFirst = true
             templates = [[CGPoint(x:0.5,y:0.42),CGPoint(x:0.26,y:0.70),CGPoint(x:0.74,y:0.70)]]
         default:
-            pinFirst = true
-            templates = [[guide.faceAnchor(ratio),CGPoint(x:0.26,y:0.62),CGPoint(x:0.74,y:0.62)]]
+            pinFirst = guide == .spiral
+            templates = [guide.layout(ratio,1).targets]
         }
         let shares = shares(n)
         var best = points
@@ -114,7 +113,7 @@ struct Composition {
 }
 
 enum RoleColor {
-    static func at(_ i:Int)->Color { [Color(red:1,green:0.81,blue:0.19),Color(red:0.28,green:0.78,blue:1),Color(red:0.32,green:0.95,blue:0.58)][i] }
+    static func at(_ i:Int)->Color { [Color(red:1,green:0.81,blue:0.19),Color(red:0.28,green:0.78,blue:1),Color(red:1,green:0.57,blue:0.80)][i] }
 }
 
 struct MultipleMarks:View {
@@ -137,8 +136,9 @@ struct MultipleMarks:View {
                 }.stroke(.white.opacity(opacity),style:StrokeStyle(lineWidth:1.2,dash:[5,3])).allowsHitTesting(false)
             }
             ForEach(reading.items.indices,id:\.self) { i in
-                let color = RoleColor.at(i)
-                if layout.hints.indices.contains(i),let hint = layout.hints[i] {
+                let hint = layout.hints.indices.contains(i) ? layout.hints[i] : nil
+                let color = hint?.good == true ? Color.green : RoleColor.at(i)
+                if let hint {
                     Circle().stroke(color,lineWidth:2).frame(width:31,height:31)
                         .overlay(alignment:.topTrailing) {
                             Text("\(i+1)").font(.system(size:10,weight:.bold)).foregroundStyle(.black)
@@ -151,12 +151,7 @@ struct MultipleMarks:View {
                         .frame(width:19,height:19).background(color,in:Circle())
                         .overlay(Circle().stroke(.white,lineWidth:1)).shadow(radius:2)
                         .frame(width:38,height:38).contentShape(Circle())
-                        .gesture(LongPressGesture(minimumDuration:0.45).exclusively(before:TapGesture()).onEnded { value in
-                            switch value {
-                            case .first: promote(i)
-                            case .second: remove(i)
-                            }
-                        })
+                        .allowsHitTesting(false)
                         .accessibilityLabel(tr("วัตถุ %@",String(i+1))).accessibilityIdentifier("subject-\(i+1)")
                         .accessibilityAction(named:tr("ตั้งเป็นวัตถุหลัก")) { promote(i) }
                         .accessibilityAction(named:tr("ลบ")) { remove(i) }
@@ -168,13 +163,14 @@ struct MultipleMarks:View {
 }
 
 extension MainView {
-    var composition:Composition { Composition(reading,guide:guide,flip:flip,ratio:frameRatio) }
+    var composition:Composition { Composition(namedReading,guide:guide,flip:flip,ratio:frameRatio) }
     var missingIndex:Int? { reading.items.firstIndex { $0.point == nil } }
     var multiTitle:String {
-        if adding { return tr("แตะวัตถุที่ %@",String(reading.items.count+1)) }
-        if let lost = missingIndex { return tr("จุด %@ หลุด · แตะเลือกใหม่",String(lost+1)) }
+        if adding { return tr("Press and hold subject %@",String(reading.items.count+1)) }
+        if let lost = missingIndex { return tr("Point %@ lost. Press and hold to select again.",String(lost+1)) }
+        guard store.isPro else { return tr("%@ วัตถุ",String(reading.items.count)) }
         let i = min(detailIndex,max(0,reading.items.count-1))
-        guard composition.hints.indices.contains(i),let mark = composition.hints[i] else { return tr("แตะเลือกวัตถุในภาพ") }
+        guard composition.hints.indices.contains(i),let mark = composition.hints[i] else { return tr("Press and hold the subject you want to photograph") }
         let x = mark.target.x, y = mark.target.y
         let row = y < 0.41 ? tr("บน") : y > 0.59 ? tr("ล่าง") : tr("กลาง")
         let col = x < 0.43 ? tr("ซ้าย") : x > 0.57 ? tr("ขวา") : ""
@@ -186,7 +182,6 @@ extension MainView {
         adding = false
         detailIndex = 0
         marker = nil
-        locked = false
         waitingForSelection = true
         camera.coach.change(action)
         if haptics { UISelectionFeedbackGenerator().selectionChanged() }
@@ -224,7 +219,14 @@ extension MainView {
                 if adding {
                     Text(multiTitle).font(.subheadline.bold()).padding(8).background(.black.opacity(0.7),in:Capsule()).allowsHitTesting(false)
                 } else {
-                    PlacementPill(lost:reading.lost,guide:guide,hint:layout.hints.first ?? nil,color:accent)
+                    if store.isPro {
+                        PlacementPill(lost:reading.lost,guide:guide,hint:layout.hints.first ?? nil,color:accent)
+                    } else if count == 0 || reading.lost {
+                        Text(tr(reading.lost ? "Subject lost. Press and hold to select again." : "Press and hold the subject you want to photograph"))
+                            .font(.subheadline.bold()).padding(.horizontal,13).padding(.vertical,8)
+                            .background(.black.opacity(0.7),in:Capsule())
+                            .accessibilityIdentifier("placementHint").allowsHitTesting(false)
+                    }
                 }
                 if count == 1 {
                     if !reading.lost { plusButton }
@@ -254,7 +256,7 @@ extension MainView {
                         .accessibilityValue(score.map(String.init) ?? "–")
                         .contextMenu {
                             if reading.items[i].point != nil { Button(tr("ตั้งเป็นวัตถุหลัก")) { promote(i) } }
-                            Button(tr("ลบวัตถุนี้"),role:.destructive) { remove(i) }
+                            Button(tr("ลบวัตถุนี้"),role:.destructive) { remove(i) }.accessibilityIdentifier("removeSubject")
                         }
                     }
                     if count < 3 && !reading.lost { plusButton }

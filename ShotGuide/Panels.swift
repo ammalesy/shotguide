@@ -3,12 +3,20 @@ import PhotosUI
 
 extension MainView {
     var visibleGuides:[Guide] {
-        if favoritesOnly { return Guide.allCases.filter { isFavorite($0) } }
-        if libraryPage == 0 { return Guide.grids.filter { $0 != .off } }
-        return Array(Guide.portraits[(female ? 20 : 0)..<(female ? 40 : 20)])
+        let matches = GuideSearch.predicate(guideQuery)
+        let catalog = store.isPro ? Guide.grids : Guide.freeGuides + Guide.proGuides
+        return catalog.filter { g in
+            guard g != .off, !favoritesOnly || isFavorite(g),
+                  guideGroup == .all || guideGroup == g.group else { return false }
+            return matches(g)
+        }
     }
-    func isFavorite(_ g:Guide)->Bool { favoriteIDs.split(separator:"|").contains(Substring(g.rawValue)) }
+    func isLocked(_ g:Guide) -> Bool { g.requiresPro && !store.isPro }
+    func isFavorite(_ g:Guide)->Bool {
+        !isLocked(g) && favoriteIDs.split(separator:"|").contains(Substring(g.rawValue))
+    }
     func toggleFavorite(_ g:Guide) {
+        guard !isLocked(g) else { return }
         var ids = favoriteIDs.split(separator:"|").map(String.init)
         if isFavorite(g) { ids.removeAll { $0 == g.rawValue } } else { ids.append(g.rawValue) }
         favoriteIDs = ids.joined(separator:"|")
@@ -22,57 +30,55 @@ extension MainView {
                     Image(systemName:favoritesOnly ? "heart.fill" : "heart").font(.title3).foregroundStyle(accent).frame(width:44,height:44)
                 }.accessibilityLabel(tr("รายการโปรด")).accessibilityIdentifier("favorites")
             }
-            if !favoritesOnly {
-                Picker(tr("หมวดไกด์"),selection:$libraryPage) {
-                    Text(tr("เส้นองค์ประกอบ")).tag(0)
-                    Text(tr("ท่าโพส")).tag(1)
-                }.pickerStyle(.segmented)
-                if libraryPage == 1 {
-                    HStack(spacing:10) {
-                        ForEach([false,true],id:\.self) { woman in
-                            Button { female = woman } label:{
-                                Text(woman ? tr("หญิง") : tr("ชาย")).font(.subheadline.bold())
-                                    .padding(.horizontal,18).frame(height:36)
-                                    .foregroundStyle(female == woman ? .black : .white)
-                                    .background(female == woman ? accent : .white.opacity(0.10),in:Capsule())
-                            }.accessibilityIdentifier(woman ? "women" : "men").accessibilityAddTraits(female == woman ? .isSelected : [])
-                        }
-                        Spacer()
-                        Text(tr("แตะเพื่อใช้เงา")).font(.caption).foregroundStyle(.secondary)
-                    }
+            HStack {
+                Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
+                TextField(tr("Search guides"),text:$guideQuery).autocorrectionDisabled()
+                    .accessibilityIdentifier("guideSearch")
+                if !guideQuery.isEmpty {
+                    Button { guideQuery = "" } label:{ Image(systemName:"xmark.circle.fill") }
                 }
-            } else {
-                Text(tr("รายการโปรด")).font(.headline)
-            }
-            if visibleGuides.isEmpty {
-                ContentUnavailableView(tr("ยังไม่มีรายการโปรด"),systemImage:"heart",description:Text(tr("แตะหัวใจบนภาพเพื่อเก็บไกด์ที่ใช้บ่อย")))
+                Divider().frame(height:20)
+                Picker(tr("All guides"),selection:$guideGroup) {
+                    ForEach(GuideGroup.allCases,id:\.self) { group in
+                        Text(tr(group.rawValue)).tag(group)
+                    }
+                }.pickerStyle(.menu).tint(accent).accessibilityIdentifier("guideCategory")
+            }.padding(.horizontal,10).frame(minHeight:44).background(.thinMaterial,in:RoundedRectangle(cornerRadius:12))
+            let results = visibleGuides
+            if results.isEmpty {
+                if !guideQuery.isEmpty || guideGroup != .all {
+                    ContentUnavailableView(tr("No matching guides"),systemImage:"magnifyingglass")
+                } else {
+                    ContentUnavailableView(tr("ยังไม่มีรายการโปรด"),systemImage:"heart",description:Text(tr("แตะหัวใจบนภาพเพื่อเก็บไกด์ที่ใช้บ่อย")))
+                }
             } else {
                 ScrollView {
                     LazyVGrid(columns:[GridItem(.adaptive(minimum:wide ? 130 : 140),spacing:12)],spacing:18) {
-                        ForEach(visibleGuides,id:\.self) { g in
+                        ForEach(results,id:\.self) { g in
                             libraryCard(g)
                         }
                     }.padding(.top,3).padding(.bottom,20)
-                }.id("\(libraryPage)-\(female)-\(favoritesOnly)")
+                }.scrollDismissesKeyboard(.immediately).id("\(favoritesOnly)-\(guideGroup)-\(guideQuery)")
             }
         }.padding(.horizontal,16).padding(.top,wide ? 2 : 10)
     }
     func libraryCard(_ g:Guide)->some View {
-        VStack(alignment:.leading,spacing:8) {
+        let locked = isLocked(g)
+        return VStack(alignment:.leading,spacing:8) {
             Button {
-                if !store.allows(g) { packSelection = g.pack; return }
                 guide = g
-                tab = .camera
+                if !locked { tab = .camera }
             } label:{
                 VStack(alignment:.leading,spacing:8) {
                     GuidePhoto(guide:g,flipped:flip)
-                        .aspectRatio(g.pose ? Guide.data[g.index].aspect : 0.82,contentMode:.fit)
+                        .aspectRatio(g.photoRatio,contentMode:.fit)
+                        .overlay { if locked { Color.black.opacity(0.68).allowsHitTesting(false) } }
                         .clipShape(RoundedRectangle(cornerRadius:15))
                         .overlay(RoundedRectangle(cornerRadius:15).strokeBorder(guide == g ? accent : .clear,lineWidth:2))
                         .overlay(alignment:.bottomLeading) {
-                            if !store.allows(g) {
-                                Image(systemName:"lock.fill").font(.caption.bold())
-                                    .padding(6).background(.black.opacity(0.6),in:Capsule()).padding(7)
+                            if locked {
+                                Label("Pro",systemImage:"lock.fill").font(.caption.bold()).foregroundStyle(.yellow)
+                                    .padding(.horizontal,9).padding(.vertical,5).background(.black.opacity(0.85),in:Capsule()).padding(8)
                             }
                         }
                     HStack(spacing:4) {
@@ -80,17 +86,17 @@ extension MainView {
                         Spacer()
                         if g == guide { Image(systemName:"checkmark.circle.fill").foregroundStyle(accent) }
                     }
-                    if !g.pose {
-                        Text(tr(g.tip)).font(.caption).foregroundStyle(.secondary).lineLimit(3,reservesSpace:true).multilineTextAlignment(.leading)
-                    }
+                        Text(tr(g.tip)).font(.caption).foregroundStyle(.secondary).lineLimit(5,reservesSpace:false).multilineTextAlignment(.leading)
                 }.contentShape(Rectangle())
             }.accessibilityIdentifier("item-"+g.rawValue)
         }.overlay(alignment:.topTrailing) {
-            Button { toggleFavorite(g) } label:{
-                Image(systemName:isFavorite(g) ? "heart.fill" : "heart").font(.system(size:15,weight:.semibold))
-                    .foregroundStyle(isFavorite(g) ? accent : Color.white)
-                    .frame(width:31,height:31).background(.black.opacity(0.5),in:Circle()).frame(width:44,height:44)
-            }.accessibilityAddTraits(isFavorite(g) ? .isSelected : []).accessibilityLabel(tr("รายการโปรด ")+tr(g.rawValue)).accessibilityIdentifier("favorite-"+g.rawValue)
+            if !locked {
+                Button { toggleFavorite(g) } label:{
+                    Image(systemName:isFavorite(g) ? "heart.fill" : "heart").font(.system(size:15,weight:.semibold))
+                        .foregroundStyle(isFavorite(g) ? accent : Color.white)
+                        .frame(width:31,height:31).background(.black.opacity(0.5),in:Circle()).frame(width:44,height:44)
+                }.accessibilityAddTraits(isFavorite(g) ? .isSelected : []).accessibilityLabel(tr("รายการโปรด ")+tr(g.rawValue)).accessibilityIdentifier("favorite-"+g.rawValue)
+            }
         }
     }
     var settings:some View {
@@ -103,20 +109,19 @@ extension MainView {
                     }.pickerStyle(.segmented).accessibilityIdentifier("languageSwitch")
                     Button(tr("Camera tour")) { tab = .camera; tourDone = false }.accessibilityIdentifier("repeatTour")
                 }
-                Section(tr("Purchases")) {
-                    restoreButton
-                    if !store.message.isEmpty { Text(store.message).font(.footnote) }
-                }
+                purchaseSection
                 Section(tr("Composition")) {
-                    Toggle(tr("แนะนำตำแหน่งวัตถุและแสดงคะแนน"),isOn:$smart)
+                    Toggle(tr("Camera level"),isOn:$showLevel).accessibilityIdentifier("cameraLevel")
+                    Toggle(tr(store.isPro ? "แนะนำตำแหน่งวัตถุและแสดงคะแนน" : "Subject scoring"),isOn:$smart)
                     if smart {
-                        Text(tr("แตะเลือกวัตถุหลัก กด + แล้วแตะเพิ่มได้อีก 2 จุด กดค้างที่หมายเลขบนภาพเพื่อเปลี่ยนตัวหลัก แตะซ้ำเพื่อลบ หรือกด × เพื่อล้างทั้งหมด")).font(.footnote).foregroundStyle(.secondary)
+                        Text(tr("Press and hold your main subject. Tap + and hold another subject to add it, up to three in total. Hold a number to make it primary. Hold a score to remove a subject, or tap × to clear all.")).font(.footnote).foregroundStyle(.secondary)
                     }
                     if smart {
-                        Text(tr("แตะคะแนนแต่ละจุดเพื่อดูตำแหน่งแนะนำ คะแนนรวมให้น้ำหนักตามลำดับ 65/35 เมื่อเลือก 2 จุด และ 60/25/15 เมื่อเลือก 3 จุด หากจุดใดหาย การถ่ายอัตโนมัติจะพักจนกว่าจะเลือกใหม่หรือลบจุดนั้น")).font(.footnote).foregroundStyle(.secondary)
+                        if store.isPro { Text(tr("แตะคะแนนแต่ละจุดเพื่อดูตำแหน่งแนะนำ คะแนนรวมให้น้ำหนักตามลำดับ 65/35 เมื่อเลือก 2 จุด และ 60/25/15 เมื่อเลือก 3 จุด หากจุดใดหาย การถ่ายอัตโนมัติจะพักจนกว่าจะเลือกใหม่หรือลบจุดนั้น")).font(.footnote).foregroundStyle(.secondary) }
                     }
                     Toggle(tr("แสดงคำแนะนำขณะถ่าย"),isOn:$tips)
                     Toggle(tr("กลับด้านไกด์"),isOn:$flip)
+                    if store.isPro { Toggle(tr("Spiral squares"),isOn:$spiralSquares).accessibilityIdentifier("spiralSquares") }
                     opacityRow
                     Button(tr("วิธีใช้ไกด์")) { panel = .guide }.foregroundStyle(accent)
                 }
@@ -142,44 +147,72 @@ extension MainView {
                     }
                 }
                 Section {
-                    Text(tr("แตะเพื่อเลือกวัตถุและโฟกัส กดค้างเพื่อวัดแสงและโฟกัสครั้งเดียว แตะอีกครั้งเพื่อกลับสู่โหมดอัตโนมัติ ใช้สองนิ้วเพื่อซูม ภาพที่บันทึกจะไม่มีเส้นไกด์")).font(.footnote).foregroundStyle(.secondary)
+                    Text(tr("Tap to focus without changing your selection. Press and hold a subject to select it. Pinch to zoom. Guides do not appear in saved photos.")).font(.footnote).foregroundStyle(.secondary)
+                }
+                Section {
+                    if ads.optionsRequired && !store.isPro {
+                        Button(tr("Ad privacy choices")) { ads.showOptions() }
+                            .disabled(ads.presenting).accessibilityIdentifier("adPrivacyOptions")
+                    }
+                    if ads.failed && !store.isPro {
+                        Button(tr("Retry ad privacy settings")) { ads.prepare(manual:true) }
+                            .disabled(ads.presenting)
+                    }
+                    Link(language == "th" ? "ความเป็นส่วนตัว" : "Privacy Policy", destination:URL(string:"https://ammalesy.github.io/shotguide/privacy.html")!)
+                    Link(language == "th" ? "ศูนย์ช่วยเหลือ" : "Support", destination:URL(string:"https://ammalesy.github.io/shotguide/")!)
+                } header: {
+                    HStack {
+                        Image("ShotGuideMark").resizable().frame(width:28,height:28)
+                            .clipShape(RoundedRectangle(cornerRadius:6)).accessibilityHidden(true)
+                        Text("ShotGuide").textCase(nil)
+                    }
                 }
             }.navigationTitle(tr("Settings")).scrollContentBackground(.hidden).background(ink)
         }
     }
     var opacityRow:some View {
         VStack(alignment:.leading) {
-            HStack { Text(guide.pose ? tr("ความเข้มของเงา") : tr("ความชัดของเส้น")); Spacer(); Text(guide.pose ? poseDimming : opacity,format:.percent.precision(.fractionLength(0))).foregroundStyle(accent) }
-            Slider(value:guide.pose ? $poseDimming : $opacity,in:0.1...(guide.pose ? 0.95 : 1),step:0.01).accessibilityLabel(tr("Guide opacity"))
+            HStack { Text(tr("ความชัดของเส้น")); Spacer(); Text(opacity,format:.percent.precision(.fractionLength(0))).foregroundStyle(accent) }
+            Slider(value:$opacity,in:0.1...1,step:0.01).accessibilityLabel(tr("Guide opacity"))
         }
     }
     var controls:some View {
         ScrollView {
             VStack(alignment:.leading,spacing:18) {
                 HStack { Text(tr("Camera controls")).font(.title2.bold()); Spacer(); Button(tr("Done")) { panel = nil }.accessibilityIdentifier("Done") }
+                VStack(alignment:.leading,spacing:4) {
+                    Toggle(isOn:$autoCapture) {
+                        Label(tr("Auto capture"),systemImage:"camera.fill")
+                    }.accessibilityIdentifier("autoCapture").tint(accent)
+                        .disabled(!smart || guide == .off)
+                        .onChange(of:autoCapture) { if autoCapture { autoCount = 0 } }
+                    Text(tr(!smart || guide == .off ? "Enable guidance and choose a guide first" : "ถ่ายทุก 2 วิ เมื่อได้ 95 คะแนนขึ้นไป"))
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 if camera.minEV < camera.maxEV {
                     HStack { Label(tr("Exposure"),systemImage:"plusminus.circle"); Spacer()
                         Button(String(format:"%+.1f EV",effectiveEV)) { ev = 0; manualEV = false; meter(reading.light) }.foregroundStyle(accent).accessibilityHint(tr("Reset"))
                     }
-                    Slider(value:Binding(get:{ effectiveEV },set:{ manualEV = true; assistedEV = 0; ev = $0 }),in:camera.minEV...camera.maxEV,step:0.1).accessibilityLabel(tr("Exposure"))
+                    HStack { exposureStep(-1); Spacer(); exposureStep(1) }
                 }
                 opacityRow
                 Toggle(tr("กลับด้านไกด์"),isOn:$flip)
+                if guide == .spiral { Toggle(tr("Spiral squares"),isOn:$spiralSquares).accessibilityIdentifier("spiralSquares") }
                 Toggle(tr("แสดงคำแนะนำขณะถ่าย"),isOn:$tips)
-                Button(tr("Reset controls")) { ev = 0; manualEV = false; assistedEV = 0; zoom = 1; opacity = 0.7; poseDimming = 0.78; flip = false; timer = 0; flash = 0; ratio = .standard; tips = false }.accessibilityIdentifier("Reset controls").foregroundStyle(accent)
+                Button(tr("Reset controls")) { autoCapture = false; exposureExpanded = false; ev = 0; manualEV = false; assistedEV = 0; zoom = 1; opacity = 0.7; flip = false; spiralSquares = true; timer = 0; flash = 0; ratio = .standard; tips = false }.accessibilityIdentifier("Reset controls").foregroundStyle(accent)
             }.padding(24)
         }
     }
     var instructions:some View {
         ScrollView {
             LazyVStack(spacing:15) {
-                Button { panel = nil; libraryPage = guide.pose ? 1 : 0; favoritesOnly = false; tab = .library } label:{
+                Button { panel = nil; favoritesOnly = false; tab = .library } label:{
                     Label(tr("เปิด Guide Item ทั้งหมด"),systemImage:"square.grid.2x2").foregroundStyle(accent)
                 }
                 ForEach(availableGuides,id:\.self) { g in
                     Button { guide = g; panel = nil; tab = .camera } label:{
                         HStack(spacing:15) {
-                            GuidePhoto(guide:g,flipped:flip).frame(width:78,height:56).clipShape(RoundedRectangle(cornerRadius:9))
+                            GuidePhoto(guide:g,flipped:flip).frame(width:56,height:56).clipShape(RoundedRectangle(cornerRadius:9))
                             VStack(alignment:.leading) {
                                 Text(tr(g.rawValue)).bold()
                                 Text(tr(g.tip)).font(.footnote).foregroundStyle(.secondary)

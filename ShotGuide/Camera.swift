@@ -189,12 +189,12 @@ final class Camera:NSObject,ObservableObject,AVCapturePhotoCaptureDelegate {
         d.videoZoomFactor = min(d.maxAvailableVideoZoomFactor,max(d.minAvailableVideoZoomFactor,requestedZoom))
         d.setExposureTargetBias(min(d.maxExposureTargetBias,max(d.minExposureTargetBias,bias)),completionHandler:nil)
     }
-    func focus(_ point:CGPoint,lock:Bool) {
+    func focus(_ point:CGPoint) {
         queue.async {
             guard let d = self.device,(try? d.lockForConfiguration()) != nil else { return }
             defer { d.unlockForConfiguration() }
-            let focus:AVCaptureDevice.FocusMode = lock ? .autoFocus : .continuousAutoFocus
-            let exposure:AVCaptureDevice.ExposureMode = lock ? .autoExpose : .continuousAutoExposure
+            let focus:AVCaptureDevice.FocusMode = d.isFocusModeSupported(.continuousAutoFocus) ? .continuousAutoFocus : .autoFocus
+            let exposure:AVCaptureDevice.ExposureMode = d.isExposureModeSupported(.continuousAutoExposure) ? .continuousAutoExposure : .autoExpose
             if d.isFocusPointOfInterestSupported && d.isFocusModeSupported(focus) {
                 d.focusPointOfInterest = point; d.focusMode = focus
             }
@@ -273,11 +273,12 @@ final class Finder:UIView {
     @objc func tapped(_ sender:UIGestureRecognizer) {
         guard sender.state == .ended && sender is UITapGestureRecognizer || sender.state == .began else { return }
         let p = sender.location(in:self)
-        onPoint?(p,preview.captureDevicePointConverted(fromLayerPoint:p),sender is UILongPressGestureRecognizer)
+        let devicePoint = preview.session == nil ? CGPoint.zero : preview.captureDevicePointConverted(fromLayerPoint:p)
+        onPoint?(p,devicePoint,sender is UILongPressGestureRecognizer)
     }
 }
 struct Live: UIViewRepresentable {
-    let session:AVCaptureSession
+    let session:AVCaptureSession?
     let orientation:CameraOrientation
     let front:Bool
     let action:(CGPoint,CGPoint,Bool)->Void
@@ -285,8 +286,13 @@ struct Live: UIViewRepresentable {
         let view = Finder()
         view.preview.videoGravity = .resizeAspectFill
         view.preview.session = session
-        view.addGestureRecognizer(UITapGestureRecognizer(target:view,action:#selector(Finder.tapped)))
-        view.addGestureRecognizer(UILongPressGestureRecognizer(target:view,action:#selector(Finder.tapped)))
+        let tap = UITapGestureRecognizer(target:view,action:#selector(Finder.tapped))
+        let hold = UILongPressGestureRecognizer(target:view,action:#selector(Finder.tapped))
+        hold.minimumPressDuration = 0.45
+        hold.allowableMovement = 12
+        tap.require(toFail:hold)
+        view.addGestureRecognizer(tap)
+        view.addGestureRecognizer(hold)
         return view
     }
     func updateUIView(_ view:Finder,context:Context) {
@@ -296,5 +302,108 @@ struct Live: UIViewRepresentable {
             view.lastOrientation = orientation
             view.lastFront = front
         }
+    }
+}
+
+import CoreMotion
+
+struct HorizonReading: Equatable {
+    let radians: Double
+    let pitch: Double
+    var rollAligned: Bool { radians == 0 }
+    var pitchAligned: Bool { pitch == 0 }
+    var aligned: Bool { rollAligned && pitchAligned }
+
+    static func measure(x: Double, y: Double, z: Double, wide: Bool, previous: Self? = nil) -> Self? {
+        // The projection of gravity vanishes when pointing straight up or down.
+        guard hypot(x, y) >= 0.22 else { return nil }
+        let tilt = (wide ? atan2(y, x) : atan2(x, -y)).remainder(dividingBy: .pi)
+        let pitch = atan2(z, hypot(x,y))
+        // Keep the two dead bands independent so adjusting pitch never unlocks roll.
+        func snap(_ angle: Double, locked: Bool) -> Double {
+            let tolerance = (locked ? 1.4 : 0.85) * .pi / 180
+            return abs(angle) <= tolerance ? 0 : angle
+        }
+        return Self(radians: snap(-tilt, locked: previous?.rollAligned == true),
+                    pitch: snap(pitch, locked: previous?.pitchAligned == true))
+    }
+}
+
+@MainActor private final class HorizonSensor: ObservableObject {
+    @Published var reading: HorizonReading?
+    private let motion = CMMotionManager()
+    private var generation = 0
+
+    func start(wide: Bool) {
+        stop()
+        guard motion.isDeviceMotionAvailable else { return }
+        let run = generation
+        motion.deviceMotionUpdateInterval = 1.0 / 30
+        motion.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: .main) { [weak self] data, _ in
+            guard let self, self.generation == run else { return }
+            let next = data.flatMap {
+                HorizonReading.measure(x: $0.gravity.x, y: $0.gravity.y, z: $0.gravity.z, wide: wide,
+                                       previous: self.reading)
+            }
+            if self.reading != next { self.reading = next }
+        }
+    }
+
+    func stop() {
+        generation += 1
+        motion.stopDeviceMotionUpdates()
+        reading = nil
+    }
+    deinit { motion.stopDeviceMotionUpdates() }
+}
+
+struct LevelBars: View {
+    let value: HorizonReading
+    let front: Bool
+    private let center: CGFloat = 108
+    private let wing: CGFloat = 26
+
+    private func bar(_ length: CGFloat, _ color: Color) -> some View {
+        Capsule().fill(color).frame(width: length, height: 1.5)
+    }
+
+    var body: some View {
+        ZStack {
+            if value.rollAligned {
+                // One stroke prevents seams where the side segments meet the center.
+                bar(center + 2 * wing, .green)
+            } else {
+                bar(center, .white)
+                HStack(spacing: center + 8) {
+                    bar(wing, .yellow)
+                    bar(wing, .yellow)
+                }
+                .rotationEffect(.radians(value.radians))
+            }
+            if !value.pitchAligned {
+                // Pitch shares the reference line but moves only along the vertical axis.
+                let offset = CGFloat(38 * tanh(value.pitch * 4.8)) * (front ? -1 : 1)
+                bar(center, .yellow).offset(y: offset)
+            }
+        }
+        .frame(width: 168, height: 168)
+        .shadow(color: .black.opacity(0.85), radius: 1, y: 0.5)
+        .allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+
+struct HorizonLevel: View {
+    let wide: Bool
+    let front: Bool
+    @StateObject private var sensor = HorizonSensor()
+    var body: some View {
+        ZStack {
+            if let value = sensor.reading {
+                LevelBars(value: value, front: front)
+            }
+        }
+        .onAppear { sensor.start(wide: wide) }
+        .onChange(of: wide) { sensor.start(wide: wide) }
+        .onDisappear { sensor.stop() }
     }
 }

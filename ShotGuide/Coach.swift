@@ -14,7 +14,7 @@ enum Subject:String {
         }
         return .object
     }
-    static let nouns:[String:String] = [
+    static let translations:[String:String] = [
         "dog":"สุนัข","puppy":"ลูกสุนัข","cat":"แมว","kitten":"ลูกแมว","bird":"นก","horse":"ม้า",
         "flower":"ดอกไม้","rose":"ดอกกุหลาบ","tree":"ต้นไม้","mountain":"ภูเขา","mountain_peak":"ยอดเขา",
         "waterfall":"น้ำตก","boat":"เรือ","sailboat":"เรือใบ","ship":"เรือ","car":"รถยนต์",
@@ -22,6 +22,64 @@ enum Subject:String {
         "cake":"เค้ก","pizza":"พิซซ่า","salad":"สลัด","cup":"แก้ว","coffee_cup":"แก้วกาแฟ",
         "bottle":"ขวด","book":"หนังสือ","clock":"นาฬิกา","person":"ตัวแบบ"
     ]
+    // Translations help older systems. Recognition accepts any specific Vision identifier.
+    static func labelName(_ raw:String) -> String? {
+        let key = raw.lowercased().replacingOccurrences(of:" ",with:"_")
+        guard !key.isEmpty,!["indoor","outdoor","structure","material","conveyance","vehicle","machine","plant","animal","mammal","liquid","food","nature","object","physical_object","canine","feline"].contains(key) else { return nil }
+        return translations[key] ?? key.replacingOccurrences(of:"_",with:" ").capitalized
+    }
+
+    // Keep scene classification separate from the name of a tapped subject.
+    static func confidentName(_ labels:[(String,Float)]) -> String? {
+        let matches = labels.compactMap { key, confidence -> (String,Float)? in
+            guard let noun = labelName(key) else { return nil }
+            return (noun,confidence)
+        }.sorted { $0.1 > $1.1 }
+        guard let best = matches.first, best.1 >= 0.70 else { return nil }
+        if let other = matches.first(where:{ $0.0 != best.0 }), best.1-other.1 < 0.12 { return nil }
+        return best.0
+    }
+
+    static func identify(box:CGRect,in image:CGImage) -> (kind:Subject,name:String?) {
+        guard let crop = SubjectBox.pixels(box,in:image), ScenePlanner.hasDetail(crop) else { return (.object,nil) }
+        let request = VNClassifyImageRequest()
+        #if targetEnvironment(simulator)
+        if let devices = try? request.supportedComputeStageDevices[.main] {
+            for case .cpu(let cpu) in devices { request.setComputeDevice(.cpu(cpu),for:.main) }
+        }
+        #endif
+        try? VNImageRequestHandler(cgImage:crop).perform([request])
+        let labels = request.results ?? []
+        return (classify(labels),confidentName(labels.prefix(8).map { ($0.identifier,$0.confidence) }))
+    }
+
+    static func identify(in image:CGImage,at point:CGPoint) -> (kind:Subject,name:String?) {
+        // Use top-left image coordinates and keep the crop centered at the tap.
+        func classifyCrop(_ fraction:CGFloat) -> [VNClassificationObservation] {
+            let w = CGFloat(image.width), h = CGFloat(image.height)
+            let size = min(w,h)*fraction
+            let rect = CGRect(x:w*point.x-size/2,y:h*point.y-size/2,width:size,height:size)
+                .intersection(CGRect(x:0,y:0,width:w,height:h)).integral
+            guard let crop = image.cropping(to:rect) else { return [] }
+            let request = VNClassifyImageRequest()
+            #if targetEnvironment(simulator)
+            if let devices = try? request.supportedComputeStageDevices[.main] {
+                for case .cpu(let cpu) in devices { request.setComputeDevice(.cpu(cpu),for:.main) }
+            }
+            #endif
+            try? VNImageRequestHandler(cgImage:crop).perform([request])
+            return request.results ?? []
+        }
+        let local = classifyCrop(0.34)
+        let kind = classify(local)
+        guard let name = confidentName(local.prefix(8).map { ($0.identifier,$0.confidence) }) else { return (kind,nil) }
+        let wider = classifyCrop(0.52)
+        let corroborated = wider.prefix(8).contains { label in
+            label.confidence >= 0.50 && labelName(label.identifier) == name
+        }
+        return (kind,corroborated ? name : nil)
+    }
+
     static let vocabulary:[(Subject,[String])] = [
         (.animal,["animal","dog","cat_","kitten","puppy","bird","wildlife","pet_","mammal"]),
         (.meal,["food","dish","meal","dessert","salad","cuisine","fruit","pizza","cake"]),
@@ -45,6 +103,9 @@ struct Reading {
     var objectName:String?
     var light = 0.5
     var warmth = 0.0
+    var sceneKind:Subject = .object
+    var candidates:[FocusCandidate] = []
+    var hasText = false
     var subjectName:String { objectName ?? "วัตถุที่เลือก" }
     var suggestion:Guide? {
         guard subject != nil, !lost else { return nil }
@@ -59,17 +120,29 @@ struct Reading {
             if dy < 0.12 && abs(points[0].x+points[1].x-1) < 0.19 { return .symmetry }
             return min(dx,dy) > 0.16 ? .diagonal : .thirds
         }
-        switch kind {
-        case .portrait: return .thirds
-        case .animal: return .lead
-        case .group,.meal: return .center
-        case .flower: return .fill
-        case .scenery: return horizon != nil ? .horizon : .layers
-        case .building: if axis != nil { return .symmetry }
-        case .road: if vanishing != nil { return .tunnel }
-        case .object: break
+        guard let point = subject else { return nil }
+        let region = candidates.filter { $0.rect.contains(point) }.min { $0.area < $1.area }
+        let area = items.first?.bounds.map { $0.width*$0.height } ?? region?.area ?? 0
+        let centered = hypot(point.x-0.5,point.y-0.5) < 0.14
+        let context = kind == .object ? sceneKind : kind
+        if area > 0.48 || (context == .flower && area > 0.12) { return .fill }
+        if context == .group || context == .meal { return .center }
+        if context == .portrait || context == .animal {
+            if centered { return .center }
+            if point.x < 0.39 || point.x > 0.61 { return .lead }
+            return .phi
         }
-        if kind == .object && axis != nil { return .symmetry }
+        if context == .road && vanishing != nil { return .tunnel }
+        if context == .building && axis != nil { return .symmetry }
+        if context == .scenery && horizon != nil { return .horizon }
+        if let axis, abs(point.x-axis) < 0.1 { return .symmetry }
+        if let v = vanishing, hypot(point.x-v.x,point.y-v.y) < 0.15 { return .tunnel }
+        if context == .scenery { return .layers }
+        if context == .flower { return .spiral }
+        if hasText || centered { return .center }
+        if area > 0 && area < 0.1 && point.y > 0.6 && abs(point.x-0.5) > 0.15 { return .negative }
+        if abs(point.x+point.y-1) < 0.07 && abs(point.x-0.5) > 0.2 { return .diagonal }
+        if abs(point.x-0.5) < 0.16 { return .phi }
         return .thirds
     }
     func match(_ guide:Guide,flip:Bool,ratio:CGFloat)->AlignmentHint? {
@@ -77,7 +150,7 @@ struct Reading {
         guard let raw = subject else { return nil }
         func reflect(_ p:CGPoint)->CGPoint { CGPoint(x:flip ? 1-p.x : p.x,y:p.y) }
         let p = reflect(raw)
-        let a:CGFloat = guide == .phi ? 0.381966 : 1/3
+        let a:CGFloat = guide == .phi ? GoldenGeometry.inset : 1/3
         let x:CGFloat = p.x < 0.5 ? a : 1-a
         let y:CGFloat = p.y < 0.5 ? a : 1-a
         let target:CGPoint
@@ -92,7 +165,6 @@ struct Reading {
         case .symmetry: target = CGPoint(x:0.5,y:p.y)
         case .thirds,.phi: target = CGPoint(x:x,y:y)
         case .horizon: target = CGPoint(x:p.x,y:y)
-        case .spiral: target = CGPoint(x:0.61,y:0.39)
         case .tunnel: target = CGPoint(x:0.5,y:0.42)
         case .triangle:
             let t = max(1,ratio*ratio)/(1+ratio*ratio)
@@ -102,7 +174,9 @@ struct Reading {
             let sum = [CGFloat(0.5),1,1.5].min { abs(p.x+p.y-$0) < abs(p.x+p.y-$1) }!
             let q = min(min(1,sum),max(max(0,sum-1),(ratio*ratio*p.x+sum-p.y)/(1+ratio*ratio)))
             target = CGPoint(x:q,y:sum-q)
-        default: target = guide.faceAnchor(ratio)
+        default:
+            guard let anchor = guide.layout(ratio,1).targets.first else { return nil }
+            target = anchor
         }
         return AlignmentHint(point:raw,target:reflect(target),guide:guide,subject:subjectName)
     }
@@ -149,7 +223,7 @@ struct AlignmentHint {
         case .frame,.fill: name = tr(subject); location = tr("ที่กลางกรอบ")
         case .layers: name = tr(subject); location = tr("ในระยะกลาง")
         case .odds: name = tr(subject); location = tr("กลางวง")+(target.y < 0.5 ? tr("บน") : tr("ล่าง")+side)
-        default: name = tr(subject); location = tr("ตรงใบหน้าของเงา")
+        default: name = tr(subject); location = tr("At the marked circle")
         }
         if good { return name+tr("อยู่")+location+tr("แล้ว") }
         return tr("วาง")+name+location
@@ -237,15 +311,26 @@ final class Coach:NSObject,ObservableObject,AVCaptureVideoDataOutputSampleBuffer
     private var aspect:CGFloat = 0.75
     private var enabled = false
     private var lastTime = 0.0
+    // Written and read on delivery. Idle scene metering stays at its lower rate.
+    private var frameInterval = 0.10
+    private var trackingActive = false {
+        didSet {
+            guard oldValue != trackingActive else { return }
+            let interval = trackingActive ? 0.05 : 0.10
+            delivery.async { self.frameInterval = interval }
+        }
+    }
     private var classified = 0.0
     private var category = Subject.object
     private var lastFrame:CGImage?
+    private var confirmedFrame:(CGImage,Reading)?
+    private var candidates:[FocusCandidate] = []
     private var tracks:[SubjectTrack?] = []
     private var pendingTap:CGPoint?
     private var version = 0
 
     enum SelectionAction {
-        case clear, remove(Int), promote(Int), place(CGPoint,Int)
+        case clear, remove(Int), promote(Int), place(CGPoint,Int), box(CGRect,Int)
     }
     func select(_ point:CGPoint?) {
         change(point.map { .place($0,0) } ?? .clear)
@@ -262,9 +347,15 @@ final class Coach:NSObject,ObservableObject,AVCaptureVideoDataOutputSampleBuffer
                     let primary = self.tracks.remove(at:index)
                     self.tracks.insert(primary,at:0)
                 }
-            case .place(let tap,let index):
+            case .place, .box:
+                let tap:CGPoint, index:Int, bounds:CGRect?
+                switch action {
+                case let .place(p,i): (tap,index,bounds) = (p,i,nil)
+                case let .box(r,i): (tap,index,bounds) = (CGPoint(x:r.midX,y:r.midY),i,r)
+                default: return
+                }
                 if let image = self.lastFrame, (0..<3).contains(index),index <= self.tracks.count {
-                    let next = SubjectTrack(tap:tap,image:image)
+                    let next = SubjectTrack(tap:tap,image:image,bounds:bounds)
                     let duplicate = self.tracks.enumerated().contains { i,current in
                         guard i != index,let other = current?.point else { return false }
                         return hypot(next.point.x-other.x,next.point.y-other.y) < 0.045
@@ -273,20 +364,26 @@ final class Coach:NSObject,ObservableObject,AVCaptureVideoDataOutputSampleBuffer
                         if index == self.tracks.count { self.tracks.append(next) }
                         else { self.tracks[index] = next }
                     }
-                } else if self.tracks.isEmpty { self.pendingTap = tap }
+                } else if self.tracks.isEmpty, bounds == nil { self.pendingTap = tap }
             }
             self.version += 1
             var result = self.previous
             self.snapshot(&result)
             self.previous = result
+            self.confirmedFrame = result.subject == nil ? nil : self.lastFrame.map { ($0,result) }
             self.publish(result)
         }
     }
     private func snapshot(_ result:inout Reading) {
-        result.items = tracks.map { SelectedPoint(point:$0?.point,name:$0?.name) }
+        trackingActive = tracks.contains { $0 != nil }
+        result.items = tracks.map { track in
+            guard let track,track.visible else { return SelectedPoint(point:nil,name:nil) }
+            return SelectedPoint(point:track.point,name:track.name,bounds:track.bounds)
+        }
         result.subject = result.items.first?.point
         result.objectName = result.items.first?.name
-        result.kind = tracks.first.flatMap { $0?.kind } ?? category
+        let local = tracks.first.flatMap { $0?.kind } ?? .object
+        result.kind = local == .object ? category : local
         result.selectionVersion = version
     }
     private func locate(in image:CGImage,result:inout Reading) {
@@ -294,18 +391,24 @@ final class Coach:NSObject,ObservableObject,AVCaptureVideoDataOutputSampleBuffer
             pendingTap = nil
             tracks = [SubjectTrack(tap:tap,image:image)]
         } else {
+            let gray = tracks.isEmpty ? nil : TrackingReference.Luma(image)
             for index in tracks.indices {
-                if let current = tracks[index], !current.advance(image) { tracks[index] = nil }
+                guard let current = tracks[index] else { continue }
+                current.advance(image,gray:gray)
+                if current.expired { tracks[index] = nil }
             }
         }
         snapshot(&result)
     }
     private var previous = Reading()
-    func temporaryAdvice() async -> SceneAdvice? {
+    func frameSnapshot(selection:Int? = nil) async -> (CGImage,Reading)? {
         await withCheckedContinuation { reply in
             worker.async {
-                guard let image = self.lastFrame else { reply.resume(returning:nil); return }
-                reply.resume(returning:self.inspect(image,self.previous))
+                if let selection, let snapshot = self.confirmedFrame, snapshot.1.selectionVersion == selection {
+                    reply.resume(returning:snapshot)
+                } else {
+                    reply.resume(returning:self.lastFrame.map { ($0,self.previous) })
+                }
             }
         }
     }
@@ -323,8 +426,9 @@ final class Coach:NSObject,ObservableObject,AVCaptureVideoDataOutputSampleBuffer
         }
     }
     private func clear() {
-        previous = Reading(); category = .object; classified = 0; pending = nil
-        pendingTap = nil; tracks.removeAll(); lastFrame = nil; version += 1
+        trackingActive = false
+        previous = Reading(); candidates = []; category = .object; classified = 0; pending = nil
+        pendingTap = nil; tracks.removeAll(); lastFrame = nil; confirmedFrame = nil; version += 1
         publish(Reading())
     }
     func update(enabled:Bool,ratio:CGFloat,scene:Int,zoom:CGFloat) {
@@ -352,7 +456,7 @@ final class Coach:NSObject,ObservableObject,AVCaptureVideoDataOutputSampleBuffer
     func captureOutput(_ output:AVCaptureOutput,didOutput sampleBuffer:CMSampleBuffer,from connection:AVCaptureConnection) {
         guard let frame = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         preview.frame(frame)
-        guard CACurrentMediaTime()-lastTime > 0.10,available.wait(timeout:.now()) == .success else { return }
+        guard CACurrentMediaTime()-lastTime > frameInterval,available.wait(timeout:.now()) == .success else { return }
         lastTime = CACurrentMediaTime()
         worker.async {
             defer { self.available.signal() }
@@ -387,17 +491,21 @@ final class Coach:NSObject,ObservableObject,AVCaptureVideoDataOutputSampleBuffer
         if now-classified > 1.2 {
             classified = now
             try? handler.perform([classification])
+            candidates = FocusCandidate.detect(cg)
             let next = Subject.classify(classification.results ?? [])
             if category == .object || pending == next { category = next }
             pending = next
         }
         var result = Reading(kind:category,horizon:structure.horizon,axis:structure.axis,vanishing:structure.vanishing)
+        result.sceneKind = category
+        result.candidates = candidates
         let avg = reduced.applyingFilter("CIAreaAverage",parameters:[kCIInputExtentKey:CIVector(cgRect:reduced.extent)])
         var rgb = [UInt8](repeating:0,count:4)
         context.render(avg,toBitmap:&rgb,rowBytes:4,bounds:CGRect(x:0,y:0,width:1,height:1),format:.RGBA8,colorSpace:CGColorSpaceCreateDeviceRGB())
         result.light = (Double(rgb[0])*0.2126+Double(rgb[1])*0.7152+Double(rgb[2])*0.0722)/255
         result.warmth = (Double(rgb[0])-Double(rgb[2]))/255
         locate(in:cg,result:&result)
+        if result.lost { confirmedFrame = nil }
         func blend(_ old:CGFloat?,_ value:CGFloat?)->CGFloat? {
             guard let old,let value,abs(old-value)<0.14 else { return value }
             return old*0.45+value*0.55
@@ -408,7 +516,7 @@ final class Coach:NSObject,ObservableObject,AVCaptureVideoDataOutputSampleBuffer
         }
         if result.kind == previous.kind {
             if previous.selectionVersion == result.selectionVersion {
-                for i in result.items.indices where previous.items.indices.contains(i) {
+                for i in result.items.indices where previous.items.indices.contains(i) && result.items[i].bounds == nil {
                     result.items[i].point = smooth(previous.items[i].point,result.items[i].point)
                 }
                 result.subject = result.items.first?.point
@@ -431,7 +539,11 @@ struct TargetMark:View {
                 .position(x:g.size.width*hint.target.x,y:g.size.height*hint.target.y)
             Circle().fill(hint.good ? Color.green : color).frame(width:9,height:9).overlay(Circle().stroke(.white))
                 .position(x:g.size.width*hint.point.x,y:g.size.height*hint.point.y)
-        }.shadow(radius:2).allowsHitTesting(false).accessibilityHidden(true)
+        }.shadow(radius:2).allowsHitTesting(false)
+            .accessibilityElement(children:.ignore)
+            .accessibilityLabel(tr(hint.guide.rawValue))
+            .accessibilityValue(String(hint.score))
+            .accessibilityIdentifier(hint.good ? "targetAligned" : "targetPending")
     }
 }
 struct ScorePill:View {
@@ -439,8 +551,7 @@ struct ScorePill:View {
     let color:Color
     var body:some View {
         HStack(spacing:4) {
-            Image(systemName:"scope").foregroundStyle((score ?? 0) >= 95 ? Color.green : color)
-            Text(score.map { $0.formatted(.number.precision(.fractionLength(0...2))) } ?? "–").font(.headline.monospacedDigit())
+            Text(score.map { String(Int($0.rounded(.down))) } ?? "–").font(.headline.monospacedDigit()).foregroundStyle((score ?? 0) >= 95 ? Color.green : color)
             Text("/100").font(.caption2)
         }.padding(.horizontal,10).frame(height:33).background(.black.opacity(0.66),in:Capsule())
             .accessibilityElement(children:.combine).accessibilityIdentifier("alignmentScore")
@@ -452,8 +563,8 @@ struct PlacementPill:View {
     let hint:AlignmentHint?
     let color:Color
     var waiting:String {
-        if lost { return tr("วัตถุหลุดจากกรอบ แตะเลือกใหม่") }
-        return guide.pose ? tr("แตะใบหน้าที่ต้องการถ่าย") : tr("แตะเลือกวัตถุในภาพ")
+        if lost { return tr("Subject lost. Press and hold to select again.") }
+        return tr("Press and hold the subject you want to photograph")
     }
     var body:some View {
         HStack(spacing:6) {
@@ -467,19 +578,40 @@ struct PlacementPill:View {
 
 // A single user-selected patch in Vision coordinates. Never switch to another salient region.
 final class SubjectTrack {
-    private let sequence = VNSequenceRequestHandler()
-    private let request:VNTrackObjectRequest
-    private var offset:CGPoint
+    private var sequence = VNSequenceRequestHandler()
+    private let reference:TrackingReference?
+    private var misses = 0
+    var visible:Bool { misses == 0 }
+    var expired:Bool { misses > 5 }
+    private var request:VNTrackObjectRequest
+    private let offset:CGPoint
     private(set) var point:CGPoint
     private(set) var name:String?
     private(set) var kind = Subject.object
 
-    init(tap:CGPoint,image:CGImage) {
+    private(set) var bounds:CGRect?
+    init(tap:CGPoint,image:CGImage,bounds:CGRect? = nil) {
+        reference = bounds.flatMap { TrackingReference(image,area:$0) }
+        if let bounds {
+            self.bounds = bounds
+            point = CGPoint(x:bounds.midX,y:bounds.midY)
+            // Offsets are measured from the center of the Vision box.
+            offset = .zero
+            let local = Subject.identify(box:bounds,in:image)
+            kind = local.kind
+            name = local.name
+            let box = CGRect(x:bounds.minX,y:1-bounds.maxY,width:bounds.width,height:bounds.height)
+            request = VNTrackObjectRequest(detectedObjectObservation:VNDetectedObjectObservation(boundingBox:box))
+            request.trackingLevel = .accurate
+            #if !targetEnvironment(simulator)
+            try? sequence.perform([request],on:image)
+            #endif
+            return
+        }
         let visionPoint = CGPoint(x:tap.x,y:1-tap.y)
         let faceRequest = VNDetectFaceRectanglesRequest()
-        let classify = VNClassifyImageRequest()
         #if targetEnvironment(simulator)
-        for request in [faceRequest as VNRequest,classify] {
+        for request in [faceRequest as VNRequest] {
             if let devices = try? request.supportedComputeStageDevices[.main] {
                 for device in devices {
                     if case .cpu = device { request.setComputeDevice(device,for:.main) }
@@ -501,30 +633,158 @@ final class SubjectTrack {
             kind = .portrait
         } else {
             point = tap
-            classify.regionOfInterest = patch.insetBy(dx:-0.05,dy:-0.05).intersection(CGRect(x:0,y:0,width:1,height:1))
-            try? handler.perform([classify])
-            let labels = classify.results ?? []
-            kind = Subject.classify(labels)
-            for label in labels.prefix(8) where label.confidence > 0.58 {
-                let key = label.identifier.lowercased().replacingOccurrences(of:" ",with:"_")
-                if let noun = Subject.nouns[key] { name = noun; break }
-            }
+            let result = Subject.identify(in:image,at:tap)
+            kind = result.kind
+            name = result.name
         }
         offset = CGPoint(x:(point.x-box.midX)/box.width,y:(1-point.y-box.midY)/box.height)
         request = VNTrackObjectRequest(detectedObjectObservation:VNDetectedObjectObservation(boundingBox:box))
         request.trackingLevel = .accurate
         #if !targetEnvironment(simulator)
-        _ = advance(image)
+        try? sequence.perform([request],on:image)
         #endif
     }
-    func advance(_ image:CGImage)->Bool {
-        do { try sequence.perform([request],on:image) } catch { return false }
-        guard let observation = request.results?.first as? VNDetectedObjectObservation,observation.confidence >= 0.45 else { return false }
-        let box = observation.boundingBox
-        let next = CGPoint(x:box.midX+offset.x*box.width,y:1-box.midY-offset.y*box.height)
-        guard (0...1).contains(next.x),(0...1).contains(next.y),hypot(next.x-point.x,next.y-point.y) < 0.35 else { return false }
-        request.inputObservation = observation
-        point = next
-        return true
+    func trackedPoint(in visionBox:CGRect) -> CGPoint {
+        CGPoint(x:visionBox.midX+offset.x*visionBox.width,y:1-visionBox.midY-offset.y*visionBox.height)
+    }
+
+    func advance(_ image:CGImage,gray:TrackingReference.Luma?) {
+        var observed:VNDetectedObjectObservation?
+        if visible, (try? sequence.perform([request],on:image)) != nil,
+           let result = request.results?.first as? VNDetectedObjectObservation, result.confidence >= 0.45 {
+            let next = trackedPoint(in:result.boundingBox)
+            if (0...1).contains(next.x),(0...1).contains(next.y),hypot(next.x-point.x,next.y-point.y)<0.35 {
+                observed = result
+            }
+        }
+        guard let previous = bounds else {
+            guard let observed else { misses = 6; return }
+            point = trackedPoint(in:observed.boundingBox)
+            request.inputObservation = observed
+            return
+        }
+        var region = previous
+        if let box = observed?.boundingBox {
+            region = CGRect(x:box.minX,y:1-box.maxY,width:box.width,height:box.height)
+        }
+        let match = gray.flatMap { reference?.locate($0,near:region,recovering:observed == nil) }
+        guard observed != nil || match != nil else {
+            // Hide the marker and pause scoring during short occlusions.
+            misses += 1
+            return
+        }
+        if let match {
+            region.origin = CGPoint(x:match.x-region.width/2,y:match.y-region.height/2)
+        }
+        if let observed {
+            request.inputObservation = observed
+        } else {
+            // Reinitialize Vision only after finding the original patch again.
+            let box = CGRect(x:region.minX,y:1-region.maxY,width:region.width,height:region.height)
+                .intersection(SubjectBox.unit)
+            sequence = VNSequenceRequestHandler()
+            request = VNTrackObjectRequest(detectedObjectObservation:VNDetectedObjectObservation(boundingBox:box))
+            request.trackingLevel = .accurate
+            try? sequence.perform([request],on:image)
+        }
+        misses = 0
+        bounds = region
+        point = CGPoint(x:region.midX,y:region.midY)
+    }
+}
+
+// A fixed appearance reference prevents errors from accumulating as the camera
+// pans. Compare the interior of the selected area so a still background along
+// its border cannot easily pull the marker away from the subject.
+struct TrackingReference {
+    struct Luma {
+        let width:Int
+        let height:Int
+        let pixels:[UInt8]
+        init?(_ image:CGImage) {
+            let w = image.width, h = image.height
+            var buffer = [UInt8](repeating:0,count:w*h)
+            let success = buffer.withUnsafeMutableBytes { bytes -> Bool in
+                guard let context = CGContext(data:bytes.baseAddress,width:w,height:h,bitsPerComponent:8,bytesPerRow:w,
+                      space:CGColorSpaceCreateDeviceGray(),bitmapInfo:CGImageAlphaInfo.none.rawValue) else { return false }
+                context.draw(image,in:CGRect(x:0,y:0,width:w,height:h))
+                return true
+            }
+            guard success else { return nil }
+            width = w; height = h; pixels = buffer
+        }
+    }
+    private let pattern:[Float]
+    private let original:CGSize
+    private static let radius = 5
+
+    private static func offsets(_ side:CGFloat)->[Int] {
+        (-radius...radius).map { Int((CGFloat($0)*side*0.072).rounded()) }
+    }
+
+    init?(_ image:CGImage,area:CGRect) {
+        guard let gray = Luma(image) else { return nil }
+        let w = area.width*CGFloat(image.width), h = area.height*CGFloat(image.height)
+        let x = Int((area.midX*CGFloat(image.width)).rounded()), y = Int((area.midY*CGFloat(image.height)).rounded())
+        guard w >= 16,h >= 16 else { return nil }
+        var values:[Float] = []
+        for dy in Self.offsets(h) {
+            for dx in Self.offsets(w) {
+                guard (0..<image.width).contains(x+dx),(0..<image.height).contains(y+dy) else { return nil }
+                values.append(Float(gray.pixels[(y+dy)*image.width+x+dx]))
+            }
+        }
+        let mean = values.reduce(0,+)/Float(values.count)
+        let centered = values.map { $0-mean }
+        let norm = sqrt(centered.reduce(0) { $0+$1*$1 })
+        guard norm > 9*sqrt(Float(values.count)) else { return nil }
+        pattern = centered.map { $0/norm }
+        original = area.size
+    }
+
+    func locate(_ gray:Luma,near area:CGRect,recovering:Bool)->CGPoint? {
+        let w = gray.width, h = gray.height
+        let x = Int((area.midX*CGFloat(w)).rounded()), y = Int((area.midY*CGFloat(h)).rounded())
+        let range = recovering ? 44 : 24
+        var best:Float = -1
+        var found = (x,y)
+        var sizes = [area.size]
+        if abs(original.width-area.width)*CGFloat(w)>3 || abs(original.height-area.height)*CGFloat(h)>3 {
+            sizes.append(original)
+        }
+        for size in sizes {
+            let xs = Self.offsets(size.width*CGFloat(w)), ys = Self.offsets(size.height*CGFloat(h))
+            let rx = xs.last!, ry = ys.last!
+            let offsets = ys.flatMap { row in xs.map { row*w+$0 } }
+            gray.pixels.withUnsafeBufferPointer { pixels in
+                pattern.withUnsafeBufferPointer { template in
+                    offsets.withUnsafeBufferPointer { indices in
+                        func compare(_ cx:Int,_ cy:Int) {
+                            guard cx >= rx,cy >= ry,cx < w-rx,cy < h-ry else { return }
+                            let base = cy*w+cx
+                            var sum:Float = 0, squares:Float = 0, dot:Float = 0
+                            for j in 0..<indices.count {
+                                let v = Float(pixels[base+indices[j]])
+                                sum += v; squares += v*v; dot += v*template[j]
+                            }
+                            let energy = squares-sum*sum/Float(indices.count)
+                            guard energy > 36*Float(indices.count) else { return }
+                            let score = dot/sqrt(energy)
+                            if score > best { best = score; found = (cx,cy) }
+                        }
+                        compare(x,y)
+                        if best < 0.985 {
+                            for dy in stride(from:-range,through:range,by:4) {
+                                for dx in stride(from:-range,through:range,by:4) { compare(x+dx,y+dy) }
+                            }
+                            let (mx,my) = found
+                            for dy in -3...3 { for dx in -3...3 { compare(mx+dx,my+dy) } }
+                        }
+                    }
+                }
+            }
+        }
+        guard best >= (recovering ? 0.90 : 0.79) else { return nil }
+        return CGPoint(x:CGFloat(found.0)/CGFloat(w),y:CGFloat(found.1)/CGFloat(h))
     }
 }
